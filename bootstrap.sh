@@ -45,10 +45,7 @@ TMPDIR="$(mktemp -d)"
 CRED_HELPER=""
 trap 'rm -rf "$TMPDIR" ${CRED_HELPER:+"$CRED_HELPER"}' EXIT
 
-# Set up git credentials from passphrase-encrypted secret if present.
-# git-repo-creds.age lives alongside this script in the bootstrap repo and is
-# encrypted with 'age -p' so it can be decrypted with just a passphrase —
-# no keys required on the new host.
+# Set up git credentials from passphrase-encrypted secret if present
 CREDS_SECRET="$SCRIPT_DIR/git-repo-creds.age"
 if [ -f "$CREDS_SECRET" ]; then
   echo "Decrypting git-repo-creds.age (you will be prompted for the passphrase)..."
@@ -119,8 +116,7 @@ fi
 mkdir -p "$(dirname "$TARGET_DIR")"
 mv "$TMPDIR/repo" "$TARGET_DIR"
 
-# Identity for commits made by this script. Passed per-command (-c) rather than
-# written with `git config`, so nothing is left in the repo's .git/config.
+# Identity for commits made by this script
 BOOTSTRAP_GIT=(git -C "$TARGET_DIR" -c user.name="NixOS Bootstrap" -c user.email="")
 
 # All auto-commits go on a dedicated branch so master isn't pushed directly
@@ -192,16 +188,16 @@ git -C "$TARGET_DIR" add "hosts/$HOSTNAME/age-key.pub"
 git -C "$TARGET_DIR" push origin "$BOOTSTRAP_BRANCH"
 git -C "$TARGET_DIR" checkout master
 
-# If credentials came from git-repo-creds.age, embed them in the remote URL
-# so nix-config git operations work after reboot without re-authenticating.
+# Presist git-repo-creds.age creds via repo-local credential-store file
 if [ -n "${GIT_CRED_USERNAME:-}" ] && [ -n "${GIT_CRED_PASSWORD:-}" ]; then
-  git -C "$TARGET_DIR" remote set-url origin \
-    "https://${GIT_CRED_USERNAME}:${GIT_CRED_PASSWORD}@${REPO_URL#*://}"
+  CRED_STORE_FILE="$TARGET_DIR/.git/git-credentials"
+  printf 'https://%s:%s@%s\n' \
+    "$GIT_CRED_USERNAME" "$GIT_CRED_PASSWORD" "${REPO_URL#*://}" > "$CRED_STORE_FILE"
+  chmod 600 "$CRED_STORE_FILE"
+  git -C "$TARGET_DIR" config credential.helper "store --file=$CRED_STORE_FILE"
 fi
 
-# The clone was made as root (from the installer session). Match whoever
-# already owns its parent directory (created for the real user during
-# nixos-install's activation) rather than requiring a username here.
+# The clone was made as root - match parent dir owner
 chown -R --reference="$(dirname "$TARGET_DIR")" "$TARGET_DIR"
 
 echo
