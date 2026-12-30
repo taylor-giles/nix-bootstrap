@@ -25,7 +25,7 @@ fi
 if [ -e /etc/age/host.key ]; then
   echo "error: /etc/age/host.key already exists on this machine." >&2
   echo "This host has already been bootstrapped - re-running bootstrap.sh is not supported." >&2
-  echo "To regenerate hardware-configuration.nix or a missing agenix key, use 'nix-regen-host' instead." >&2
+  echo "To regenerate hardware-configuration.nix or a missing agenix key, use 'nixman regen-host' instead." >&2
   exit 1
 fi
 
@@ -42,42 +42,31 @@ export NIX_CONFIG="experimental-features = nix-command flakes"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 TMPDIR="$(mktemp -d)"
-CRED_HELPER=""
-trap 'rm -rf "$TMPDIR" ${CRED_HELPER:+"$CRED_HELPER"}' EXIT
+trap 'rm -rf "$TMPDIR"' EXIT
 
-# Set up git credentials from passphrase-encrypted secret if present
-CREDS_SECRET="$SCRIPT_DIR/git-repo-creds.age"
-if [ -f "$CREDS_SECRET" ]; then
-  echo "Decrypting git-repo-creds.age (you will be prompted for the passphrase)..."
-  DECRYPTED="$(nix shell nixpkgs#age --command age -d "$CREDS_SECRET")"
+read -rp "Repo URL: " REPO_URL
 
-  GIT_CRED_USERNAME=""
-  GIT_CRED_PASSWORD=""
-  while IFS='=' read -r key value; do
-    case "$key" in
-      username) GIT_CRED_USERNAME="$value" ;;
-      password) GIT_CRED_PASSWORD="$value" ;;
-      url)      REPO_URL="$value" ;;
-    esac
-  done <<< "$DECRYPTED"
+# Only authenticate if the repo isn't already reachable. gh is used (device
+# flow: no browser needed here) only for github.com URLs.
+USED_GH=0
+repo_reachable() {
+  GIT_TERMINAL_PROMPT=0 git ls-remote "$REPO_URL" HEAD >/dev/null 2>&1
+}
 
-  if [ -n "$GIT_CRED_USERNAME" ] && [ -n "$GIT_CRED_PASSWORD" ]; then
-    export GIT_CRED_USERNAME GIT_CRED_PASSWORD
-    CRED_HELPER="$(mktemp)"
-    cat > "$CRED_HELPER" << 'HELPER_EOF'
-#!/bin/sh
-printf 'username=%s\npassword=%s\n' "$GIT_CRED_USERNAME" "$GIT_CRED_PASSWORD"
-HELPER_EOF
-    chmod +x "$CRED_HELPER"
-    git config --global credential.helper "$CRED_HELPER"
-    echo "Git credentials configured from git-repo-creds.age."
-  else
-    echo "warning: git-repo-creds.age decrypted but missing username= or password= lines; proceeding without configured credentials." >&2
+if ! repo_reachable; then
+  case "$REPO_URL" in
+    https://github.com/*|http://github.com/*)
+      echo "$REPO_URL is not accessible without authentication; logging in with gh."
+      echo "gh will print a code - enter it at https://github.com/login/device on any other device."
+      nix shell nixpkgs#gh --command gh auth login -h github.com -p https -w
+      nix shell nixpkgs#gh --command gh auth setup-git -h github.com
+      USED_GH=1
+      ;;
+  esac
+  if ! repo_reachable; then
+    echo "error: cannot access $REPO_URL (configure git credentials for it and re-run)" >&2
+    exit 1
   fi
-fi
-
-if [ -z "$REPO_URL" ]; then
-  read -rp "Repo URL: " REPO_URL
 fi
 
 # Clone to a temp dir first so we can read NIX_CONFIG_DIR from the host config
@@ -134,7 +123,7 @@ git -C "$TARGET_DIR" add "hosts/$HOSTNAME/hardware-configuration.nix"
 HOST_KEY_FILE="$TARGET_DIR/hosts/$HOSTNAME/age-key.pub"
 if [ -e "$HOST_KEY_FILE" ]; then
   echo "error: $HOST_KEY_FILE already exists - $HOSTNAME has already been bootstrapped." >&2
-  echo "To regenerate hardware-configuration.nix or a missing agenix key on that host, use 'nix-regen-host' instead." >&2
+  echo "To regenerate hardware-configuration.nix or a missing agenix key on that host, use 'nixman regen-host' instead." >&2
   exit 1
 fi
 
@@ -188,13 +177,21 @@ git -C "$TARGET_DIR" add "hosts/$HOSTNAME/age-key.pub"
 git -C "$TARGET_DIR" push origin "$BOOTSTRAP_BRANCH"
 git -C "$TARGET_DIR" checkout master
 
-# Presist git-repo-creds.age creds via repo-local credential-store file
-if [ -n "${GIT_CRED_USERNAME:-}" ] && [ -n "${GIT_CRED_PASSWORD:-}" ]; then
-  CRED_STORE_FILE="$TARGET_DIR/.git/git-credentials"
-  printf 'https://%s:%s@%s\n' \
-    "$GIT_CRED_USERNAME" "$GIT_CRED_PASSWORD" "${REPO_URL#*://}" > "$CRED_STORE_FILE"
-  chmod 600 "$CRED_STORE_FILE"
-  git -C "$TARGET_DIR" config credential.helper "store --file=$CRED_STORE_FILE"
+# Carry the gh login over to the installed system so git keeps working there.
+# Only done when the config lives under /mnt/home/<user>; that user gets it.
+# system-profiles/core installs gh and its git credential helper.
+GH_DEST=""
+GH_COPIED=0
+if [ "$USED_GH" -eq 1 ] && [ -f "$HOME/.config/gh/hosts.yml" ]; then
+  case "$TARGET_DIR" in
+    /mnt/home/*/*) GH_DEST="/mnt/home/$(echo "${TARGET_DIR#/mnt/home/}" | cut -d/ -f1)" ;;
+  esac
+  if [ -n "$GH_DEST" ] && [ -d "$GH_DEST" ]; then
+    install -d -m 700 "$GH_DEST/.config/gh"
+    install -m 600 "$HOME/.config/gh/hosts.yml" "$GH_DEST/.config/gh/hosts.yml"
+    chown --reference="$GH_DEST" "$GH_DEST/.config" "$GH_DEST/.config/gh" "$GH_DEST/.config/gh/hosts.yml"
+    GH_COPIED=1
+  fi
 fi
 
 # The clone was made as root - match parent dir owner
@@ -203,6 +200,11 @@ chown -R --reference="$(dirname "$TARGET_DIR")" "$TARGET_DIR"
 echo
 echo "Bootstrap complete! Next steps:"
 echo "  > Merge branch '$BOOTSTRAP_BRANCH' into master on your git remote"
-echo "  > Run './reencrypt-secrets.sh' on an existing host, then push the new secrets"
+echo "  > Run 'nixman reencrypt' on an existing host, then push the new secrets"
 echo "  > Reboot (out of live boot) on this machine and log in"
-echo "  > Run 'nix-update' on this machine"
+echo "  > Run 'nixman update' on this machine"
+if [ "$GH_COPIED" -eq 1 ]; then
+  echo "  > Your gh login was copied to ${GH_DEST#/mnt}/.config/gh/hosts.yml; it will be used once the config's gh profile is applied"
+elif [ "$USED_GH" -eq 1 ]; then
+  echo "  > gh credentials were not copied to the new system; run 'gh auth login' after first boot"
+fi
